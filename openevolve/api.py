@@ -3,20 +3,22 @@ High-level API for using OpenEvolve as a library
 """
 
 import asyncio
+import inspect
+import os
 import pickle
 import tempfile
-import os
+import textwrap
 import uuid
-import inspect
-from typing import Union, Callable, Optional, List, Dict, Any, Tuple
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
+from openevolve.config import Config, LLMModelConfig, load_config
 from openevolve.controller import OpenEvolve
-from openevolve.config import Config, load_config, LLMModelConfig
 from openevolve.database import Program
 from openevolve.population import PopulationStrategy
 from openevolve.selection import IslandSelector
+from openevolve.utils.metrics_utils import get_fitness_score
 
 
 @dataclass
@@ -169,7 +171,7 @@ async def _run_evolution_async(
 
         # Auto-disable cascade evaluation if the evaluator doesn't define stage functions
         if config_obj.evaluator.cascade_evaluation:
-            with open(evaluator_path, "r") as f:
+            with open(evaluator_path, "r", encoding="utf-8") as f:
                 eval_content = f.read()
             if "evaluate_stage1" not in eval_content:
                 config_obj.evaluator.cascade_evaluation = False
@@ -184,7 +186,9 @@ async def _run_evolution_async(
             population_strategy=population_strategy,
         )
 
-        best_program = await controller.run(iterations=iterations,target_score=target_score,checkpoint_path=checkpoint_path)
+        best_program = await controller.run(
+            iterations=iterations, target_score=target_score, checkpoint_path=checkpoint_path
+        )
 
         # Prepare result
         best_score = 0.0
@@ -195,12 +199,8 @@ async def _run_evolution_async(
             best_code = best_program.code
             metrics = best_program.metrics or {}
 
-            if "combined_score" in metrics:
-                best_score = metrics["combined_score"]
-            elif metrics:
-                numeric_metrics = [v for v in metrics.values() if isinstance(v, (int, float))]
-                if numeric_metrics:
-                    best_score = sum(numeric_metrics) / len(numeric_metrics)
+            if metrics:
+                best_score = get_fitness_score(metrics, config_obj.database.feature_dimensions)
 
         return EvolutionResult(
             best_program=best_program,
@@ -255,7 +255,7 @@ def _prepare_program(
         temp_dir = tempfile.gettempdir()
 
     program_file = os.path.join(temp_dir, f"program_{uuid.uuid4().hex[:8]}.py")
-    with open(program_file, "w") as f:
+    with open(program_file, "w", encoding="utf-8") as f:
         f.write(code)
     temp_files.append(program_file)
 
@@ -360,7 +360,7 @@ def evaluate(program_path):
         temp_dir = tempfile.gettempdir()
 
     eval_file = os.path.join(temp_dir, f"evaluator_{uuid.uuid4().hex[:8]}.py")
-    with open(eval_file, "w") as f:
+    with open(eval_file, "w", encoding="utf-8") as f:
         f.write(evaluator_code)
     temp_files.append(eval_file)
 
@@ -406,7 +406,7 @@ def evolve_function(
     """
 
     # Get function source code
-    func_source = inspect.getsource(func)
+    func_source = textwrap.dedent(inspect.getsource(func))
     func_name = func.__name__
 
     # Ensure the function source has evolution markers
@@ -534,7 +534,7 @@ def evolve_algorithm(
     """
 
     # Get class source code
-    class_source = inspect.getsource(algorithm_class)
+    class_source = textwrap.dedent(inspect.getsource(algorithm_class))
 
     # Ensure the class has evolution markers
     if "EVOLVE-BLOCK-START" not in class_source:
@@ -551,8 +551,6 @@ def evolve_algorithm(
         class_source = "\n".join(lines)
 
     # Create a self-contained evaluator as a code string so it works in subprocesses.
-    import textwrap
-
     class_name = algorithm_class.__name__
     benchmark_source = textwrap.dedent(inspect.getsource(benchmark))
 

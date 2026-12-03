@@ -3,6 +3,7 @@ Prompt sampling for OpenEvolve
 """
 
 import logging
+import math
 import random
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -10,9 +11,9 @@ from openevolve.config import PromptConfig
 from openevolve.prompt.templates import TemplateManager
 from openevolve.utils.format_utils import format_metrics_safe
 from openevolve.utils.metrics_utils import (
-    safe_numeric_average,
-    get_fitness_score,
     format_feature_coordinates,
+    get_fitness_score,
+    safe_numeric_average,
 )
 
 logger = logging.getLogger(__name__)
@@ -190,7 +191,7 @@ class PromptSampler:
         # Use safe formatting to handle mixed numeric and string values
         formatted_parts = []
         for name, value in metrics.items():
-            if isinstance(value, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
                 try:
                     formatted_parts.append(f"- {name}: {value:.4f}")
                 except (ValueError, TypeError):
@@ -283,10 +284,14 @@ class PromptSampler:
                 "changes", self.template_manager.get_fragment("attempt_unknown_changes")
             )
 
-            # Format performance metrics using safe formatting
+            # Format performance metrics using safe formatting:
+            # Booleans are flags, not numeric scores; format as literal 'True' / 'False'
+            # rather than floating point numbers (e.g., avoid 'valid: 1.0000').
             performance_parts = []
             for name, value in program.get("metrics", {}).items():
-                if isinstance(value, (int, float)):
+                if isinstance(value, bool):
+                    performance_parts.append(f"{name}: {value}")
+                elif isinstance(value, (int, float)):
                     try:
                         performance_parts.append(f"{name}: {value:.4f}")
                     except (ValueError, TypeError):
@@ -310,17 +315,30 @@ class PromptSampler:
                 prog_value = program_metrics.get(m, 0)
                 parent_value = parent_metrics.get(m, 0)
 
-                # Only compare if both values are numeric
-                if isinstance(prog_value, (int, float)) and isinstance(parent_value, (int, float)):
-                    if prog_value > parent_value:
-                        numeric_comparisons_improved.append(True)
-                    else:
-                        numeric_comparisons_improved.append(False)
+                # Only compare genuine numeric metrics. Boolean flags (which subclass int
+                # in Python) such as valid=False -> valid=True must not be treated as
+                # numeric improvements (+1.0), and NaN values must not distort comparisons.
+                if (
+                    isinstance(prog_value, (int, float))
+                    and not isinstance(prog_value, bool)
+                    and isinstance(parent_value, (int, float))
+                    and not isinstance(parent_value, bool)
+                ):
+                    try:
+                        prog_float = float(prog_value)
+                        parent_float = float(parent_value)
+                        if not math.isnan(prog_float) and not math.isnan(parent_float):
+                            if prog_float > parent_float:
+                                numeric_comparisons_improved.append(True)
+                            else:
+                                numeric_comparisons_improved.append(False)
 
-                    if prog_value < parent_value:
-                        numeric_comparisons_regressed.append(True)
-                    else:
-                        numeric_comparisons_regressed.append(False)
+                            if prog_float < parent_float:
+                                numeric_comparisons_regressed.append(True)
+                            else:
+                                numeric_comparisons_regressed.append(False)
+                    except (ValueError, TypeError, OverflowError):
+                        continue
 
             # Determine outcome based on numeric comparisons
             if numeric_comparisons_improved and all(numeric_comparisons_improved):
@@ -358,7 +376,7 @@ class PromptSampler:
             if not key_features:
                 key_features = []
                 for name, value in program.get("metrics", {}).items():
-                    if isinstance(value, (int, float)):
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
                         try:
                             key_features.append(
                                 self.template_manager.get_fragment("top_program_metrics_prefix")
@@ -592,7 +610,11 @@ class PromptSampler:
         # Analyze metrics for standout characteristics
         metrics = program.get("metrics", {})
         for metric_name, value in metrics.items():
-            if isinstance(value, (int, float)):
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and not math.isnan(float(value))
+            ):
                 if value >= 0.9:
                     features.append(
                         f"{self.template_manager.get_fragment('inspiration_metrics_excellent').format(metric_name=metric_name, value=value)}"
@@ -734,10 +756,24 @@ class PromptSampler:
         # Named "redaction_patterns" rather than "secret_*" so SAST tools do not
         # misread this redaction table as a hardcoded secret.
         redaction_patterns = [
-            (r"[A-Za-z0-9]{32,}", "<REDACTED_TOKEN>"),  # Long alphanumeric tokens
-            (r"sk-[A-Za-z0-9]{48}", "<REDACTED_API_KEY>"),  # OpenAI-style API keys
+            (r"\bsk-[A-Za-z0-9_-]{20,}\b", "<REDACTED_API_KEY>"),  # OpenAI-style API keys
+            # Require both letters and digits so long compiler identifiers are preserved.
+            # Hexadecimal digests such as Git commit SHAs are ordinary diagnostic data.
+            (
+                r"(?![0-9A-Fa-f]{32,}(?![A-Za-z0-9]))"
+                r"(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*[0-9])"
+                r"[A-Za-z0-9]{32,}",
+                "<REDACTED_TOKEN>",
+            ),
             (r"password[=:]\s*[^\s]+", "password=<REDACTED>"),  # Password assignments
-            (r"token[=:]\s*[^\s]+", "token=<REDACTED>"),  # Token assignments
+            # Leave parser diagnostics and short quoted tokens such as
+            # "unexpected token: '}'" untouched.
+            (
+                r"(?<![A-Za-z0-9_])(?<!unexpected )(?<!expected )"
+                r"([A-Za-z0-9_-]*token)\s*[=:]\s*"
+                r"(?!['\"](?:[^\sA-Za-z0-9]+|[^\s]{1,2})['\"])\S+",
+                r"\1=<REDACTED>",
+            ),
         ]
 
         for pattern, replacement in redaction_patterns:
